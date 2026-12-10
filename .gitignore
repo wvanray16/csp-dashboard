@@ -3,3 +3,5 @@ node_modules/
 *.log
 access-codes.txt
 iv-history/
+.playwright-mcp/
+.claude/

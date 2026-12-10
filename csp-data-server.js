@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import path from "path";
+import { askWeb, AnswerError, isConfigured as perplexityConfigured } from "./perplexity-answer.js";
 
 const app = express();
 app.use(cors());
@@ -79,12 +80,13 @@ app.get("/logout", (_req, res) => {
 // Everything past this point requires a valid access code.
 app.use((req, res, next) => {
   if (authed(req)) return next();
-  if (["/quote", "/options", "/earnings", "/earnings/status", "/history"].includes(req.path))
+  if (["/quote", "/options", "/earnings", "/earnings/status", "/history", "/ask"].includes(req.path))
     return res.status(401).json({ error: "Unauthorized — sign in with your access code." });
   return res.redirect("/login");
 });
 
-app.use(express.static("."));                 // serves the dashboard (now gated)
+/* Deliberately no express.static("."): it would let any member download every file in this folder,
+   including access-codes.txt. The dashboard is one self-contained page, served by the route at the bottom. */
 
 // Tradier serves real options chains (with ORATS greeks/IV) reliably from cloud IPs,
 // unlike Yahoo which blocks datacenter addresses. The token is provided via an
@@ -282,5 +284,53 @@ app.get("/history", async (req, res) => {
   } catch (err) { console.error("[/history]", err.message); res.status(500).json({ error: err.message }); }
 });
 
-app.get("/", (_req, res) => res.sendFile(path.resolve("csp-dashboard.html")));
-app.listen(PORT, () => console.log(`CSP dashboard -> http://localhost:${PORT}  (data: ${TRADIER_BASE}, access codes loaded: ${CODES.size})`));
+/* Web-grounded Q&A (Perplexity Agent API). Each call costs real money, so it is limited three ways:
+     ASK_LIMIT        questions per minute, per access code (default 6)
+     ASK_DAILY_LIMIT  questions per UTC day, per access code (default 30)
+     ASK_DAILY_TOTAL  questions per UTC day, all codes together (default 200)
+   Setting any of them to 0 turns /ask off. Counts are in memory, so a restart (or Render's free-tier
+   sleep) resets them: also set a spending limit in the Perplexity account as the hard stop.
+   POST /ask  {"question": "...", "previous_response_id": "resp_..."?}
+   -> {answer, sources:[{title,url}], responseId, model, costUsd} */
+const limitEnv = (name, dflt) => {
+  const raw = (process.env[name] || "").trim();
+  return /^\d+$/.test(raw) ? Number(raw) : dflt;         // unset or malformed -> the default, never unlimited
+};
+const ASK_LIMIT = limitEnv("ASK_LIMIT", 6);
+const ASK_DAILY_LIMIT = limitEnv("ASK_DAILY_LIMIT", 30);
+const ASK_DAILY_TOTAL = limitEnv("ASK_DAILY_TOTAL", 200);
+const _askDay = { day: "", total: 0, byCode: new Map() };
+const _askHits = new Map();   // access code -> timestamps (ms) within the last minute
+app.post("/ask", express.json({ limit: "8kb" }), async (req, res) => {
+  const code = cookieVal(req, COOKIE);
+  const now = Date.now();
+  const hits = (_askHits.get(code) || []).filter(t => now - t < 60_000);
+  if (hits.length >= ASK_LIMIT) {
+    res.set("Retry-After", String(Math.ceil((60_000 - (now - (hits[0] ?? now))) / 1000)));
+    return res.status(429).json({ error: `Too many questions — limit is ${ASK_LIMIT} per minute.` });
+  }
+  const today = dstr(new Date(now));
+  if (_askDay.day !== today) { _askDay.day = today; _askDay.total = 0; _askDay.byCode.clear(); }
+  const used = _askDay.byCode.get(code) || 0;
+  if (used >= ASK_DAILY_LIMIT || _askDay.total >= ASK_DAILY_TOTAL) {
+    res.set("Retry-After", String(Math.ceil((Date.parse(addDays(today, 1)) - now) / 1000)));
+    return res.status(429).json({ error: used >= ASK_DAILY_LIMIT
+      ? `Daily limit reached — ${ASK_DAILY_LIMIT} questions per day. Try again tomorrow.`
+      : "The class has used today's questions. Try again tomorrow." });
+  }
+  // Counted before the paid call, so a burst of parallel requests cannot slip past the limits.
+  hits.push(now); _askHits.set(code, hits);
+  _askDay.byCode.set(code, used + 1); _askDay.total++;
+  try {
+    const prev = typeof req.body?.previous_response_id === "string" ? req.body.previous_response_id : undefined;
+    res.json(await askWeb(req.body?.question, { previousResponseId: prev }));
+  } catch (err) {
+    if (!(err instanceof AnswerError)) console.error("[/ask]", err.message);
+    else if (err.status >= 500) console.error("[/ask]", err.message);
+    if (err.retryAfter) res.set("Retry-After", String(err.retryAfter));
+    res.status(err.status || 500).json({ error: err instanceof AnswerError ? err.message : "Unexpected error" });
+  }
+});
+
+app.get(["/", "/csp-dashboard.html"], (_req, res) => res.sendFile(path.resolve("csp-dashboard.html")));
+app.listen(PORT, () => console.log(`CSP dashboard -> http://localhost:${PORT}  (data: ${TRADIER_BASE}, access codes loaded: ${CODES.size}, perplexity: ${perplexityConfigured() ? "on" : "off"})`));
